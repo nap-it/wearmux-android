@@ -47,7 +47,12 @@ internal fun WearableService.updateWristbandTrafficProfile(reason: String) {
     val targetRate = desiredWristbandSensorRateMs()
     if (wristbandSensorRateAppliedMs == targetRate) return
     val includeMagnetometer = SensorRatePolicy.includeMagnetometer(WearableService._mlProcessingLocation.value)
-    clients.forEach { it.setSensorsConfig(targetRate, includeMagnetometer, includePressure = false) }
+    clients.forEach {
+        it.setSensorsConfig(
+            targetRate, includeMagnetometer, includePressure = false,
+            includeLinearAcceleration = true, includeGameRotation = true,
+        )
+    }
     wristbandSensorRateAppliedMs = targetRate
     WearableService.appendLog("BS sensors: imu=${targetRate}ms, mag=$includeMagnetometer ($reason) · ${clients.size} pulseira(s)")
 }

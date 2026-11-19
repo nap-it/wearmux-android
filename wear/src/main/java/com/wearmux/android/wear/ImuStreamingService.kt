@@ -78,6 +78,10 @@ class ImuStreamingService : Service(), SensorEventListener {
     private var channel: ChannelClient.Channel? = null
     private var output: OutputStream? = null
 
+    private val gameRotationSensor: Sensor? by lazy {
+        sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    }
+
     // Buffer de chunk: 16 amostras × 32B
     private val chunkBuffer = ByteBuffer.allocate(CHUNK_SIZES * WatchProtocol.IMU_SAMPLE_SIZE)
         .order(ByteOrder.LITTLE_ENDIAN)
@@ -92,6 +96,16 @@ class ImuStreamingService : Service(), SensorEventListener {
     @Volatile private var latestMxX10: Short = 0
     @Volatile private var latestMyX10: Short = 0
     @Volatile private var latestMzX10: Short = 0
+    @Volatile private var latestQxQ14: Short = 0
+    @Volatile private var latestQyQ14: Short = 0
+    @Volatile private var latestQzQ14: Short = 0
+    @Volatile private var latestGxMdps: Short = 0
+    @Volatile private var latestGyMdps: Short = 0
+    @Volatile private var latestGzMdps: Short = 0
+
+    // Pareia amostras accel/gyro (taxa-mestre) com o evento de orientação
+    // fundido (GAME_ROTATION_VECTOR), que chega com ~10ms de atraso médio.
+    private val samplePairer = ImuSamplePairer()
 
     override fun onCreate() {
         super.onCreate()
@@ -203,8 +217,19 @@ class ImuStreamingService : Service(), SensorEventListener {
         // microsegundos directos (1_000_000 / rate).
         val periodUs = 1_000_000 / _sampleRateHz.value.coerceAtLeast(1)
 
-        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-            sensorManager.registerListener(this, it, periodUs)
+        // TYPE_LINEAR_ACCELERATION reporta aceleração já sem gravidade (fundida
+        // pelo SO), tal como o BNO085 do wristband já faz no chip. TYPE_ACCELEROMETER
+        // (bruto, com gravidade ≈9.81 m/s²) causava um resíduo de gravidade
+        // sistemático em acc_glb que o RNN de translação integrava em drift de
+        // posição — confirmado em teste com watch+wristband no mesmo pulso.
+        val linearAccelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        if (linearAccelSensor != null) {
+            sensorManager.registerListener(this, linearAccelSensor, periodUs)
+        } else {
+            Log.w(TAG, "TYPE_LINEAR_ACCELERATION not available, falling back to raw TYPE_ACCELEROMETER (gravity residual expected)")
+            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                sensorManager.registerListener(this, it, periodUs)
+            }
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
             sensorManager.registerListener(this, it, periodUs)
@@ -217,6 +242,9 @@ class ImuStreamingService : Service(), SensorEventListener {
         sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
+        gameRotationSensor?.let {
+            sensorManager.registerListener(this, it, periodUs)
+        } ?: Log.w(TAG, "GAME_ROTATION_VECTOR sensor not available")
     }
 
     private fun unregisterSensors() {
@@ -225,8 +253,16 @@ class ImuStreamingService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                // m/s² → mg : valor / 9.80665 * 1000. Gravidade já removida pelo SO.
+                latestAxMg = (event.values[0] * 101.97f).toInt().toShort()
+                latestAyMg = (event.values[1] * 101.97f).toInt().toShort()
+                latestAzMg = (event.values[2] * 101.97f).toInt().toShort()
+            }
             Sensor.TYPE_ACCELEROMETER -> {
-                // m/s² → mg : valor / 9.80665 * 1000
+                // Fallback só usado quando TYPE_LINEAR_ACCELERATION não existe no
+                // dispositivo — ver registerSensors(). Mesma conversão; resíduo de
+                // gravidade fica a cargo do offset de calibração do live_demo.py.
                 latestAxMg = (event.values[0] * 101.97f).toInt().toShort()
                 latestAyMg = (event.values[1] * 101.97f).toInt().toShort()
                 latestAzMg = (event.values[2] * 101.97f).toInt().toShort()
@@ -240,17 +276,36 @@ class ImuStreamingService : Service(), SensorEventListener {
             Sensor.TYPE_GYROSCOPE -> {
                 // rad/s → mdps : valor * (180/π) * 1000
                 val radToMdps = 57295.78f
-                val gx = (event.values[0] * radToMdps).toInt().toShort()
-                val gy = (event.values[1] * radToMdps).toInt().toShort()
-                val gz = (event.values[2] * radToMdps).toInt().toShort()
-                emitSample(
-                    timestampUs = SystemClock.elapsedRealtimeNanos() / 1000,
-                    gx = gx, gy = gy, gz = gz,
+                latestGxMdps = (event.values[0] * radToMdps).toInt().toShort()
+                latestGyMdps = (event.values[1] * radToMdps).toInt().toShort()
+                latestGzMdps = (event.values[2] * radToMdps).toInt().toShort()
+                samplePairer.record(
+                    ImuSamplePairer.AccelGyroSample(
+                        event.timestamp,
+                        latestAxMg, latestAyMg, latestAzMg,
+                        latestGxMdps, latestGyMdps, latestGzMdps,
+                    )
                 )
             }
             Sensor.TYPE_HEART_RATE -> {
                 val bpm = event.values.firstOrNull()?.toInt() ?: return
                 if (bpm in 30..220) sendHeartRate(bpm)
+            }
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                latestQxQ14 = (event.values[0] * 16384f).toInt().toShort()
+                latestQyQ14 = (event.values[1] * 16384f).toInt().toShort()
+                latestQzQ14 = (event.values[2] * 16384f).toInt().toShort()
+
+                val paired = samplePairer.pairWith(event.timestamp)
+                if (paired != null) {
+                    latestAxMg = paired.ax
+                    latestAyMg = paired.ay
+                    latestAzMg = paired.az
+                    emitSample(
+                        timestampUs = SystemClock.elapsedRealtimeNanos() / 1000,
+                        gx = paired.gx, gy = paired.gy, gz = paired.gz,
+                    )
+                }
             }
         }
     }
@@ -280,6 +335,7 @@ class ImuStreamingService : Service(), SensorEventListener {
                 latestAxMg, latestAyMg, latestAzMg,
                 gx, gy, gz,
                 latestMxX10, latestMyX10, latestMzX10,
+                latestQxQ14, latestQyQ14, latestQzQ14,
             )
             chunkCount++
             if (chunkCount >= CHUNK_SIZES) {

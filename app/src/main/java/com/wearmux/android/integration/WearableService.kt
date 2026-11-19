@@ -56,6 +56,7 @@ import com.wearmux.android.integration.modules.wearos.WatchClient
 import com.wearmux.android.integration.observation.Timestamper
 import com.wearmux.android.integration.protocol.GlassesImuSample
 import com.wearmux.android.integration.protocol.ImuSample
+import com.wearmux.android.integration.protocol.PhoneFusedImuSample
 import com.wearmux.android.integration.safety.AtcllSafetyAlerts
 import com.wearmux.android.integration.safety.CrossingIntentionEvaluator
 import com.wearmux.android.integration.safety.CrossingValidationDecision
@@ -160,6 +161,10 @@ class WearableService : Service(), LifecycleOwner {
         internal const val MQTT_PREF_ENABLED = "mqtt_enabled"
         internal const val MQTT_PREF_BROKER = "mqtt_broker_url"
         internal const val MQTT_PREF_TOPIC_PREFIX = "mqtt_topic_prefix"
+        internal const val IMUCOCO_PREF_ENABLED = "imucoco_enabled"
+        internal const val IMUCOCO_PREF_HOST = "imucoco_host"
+        internal const val IMUCOCO_PREF_PORT = "imucoco_port"
+        internal const val IMUCOCO_PREF_USER_ID = "imucoco_user_id"
 
         internal const val GLASSES_MIC_TRANSITION_TIMEOUT_MS = 3_000L
         enum class GlassesMicStreamState { IDLE, STARTING, STREAMING, STOPPING, ERROR }
@@ -216,8 +221,14 @@ class WearableService : Service(), LifecycleOwner {
         internal val _latestGlassesImu = MutableStateFlow<GlassesImuSample?>(null); val latestGlassesImu: StateFlow<GlassesImuSample?> = _latestGlassesImu
         internal val _glassesImuStream = MutableSharedFlow<GlassesImuSample>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val glassesImuStream: SharedFlow<GlassesImuSample> = _glassesImuStream
+        internal val _glassesFusedImuStream = MutableSharedFlow<com.wearmux.android.integration.protocol.GlassesFusedImuSample>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val glassesFusedImuStream: SharedFlow<com.wearmux.android.integration.protocol.GlassesFusedImuSample> = _glassesFusedImuStream
+        internal val _phoneImuStream = MutableSharedFlow<PhoneFusedImuSample>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val phoneImuStream: SharedFlow<PhoneFusedImuSample> = _phoneImuStream
         internal val _wristbandImuStream = MutableSharedFlow<com.wearmux.android.integration.protocol.WristbandImuSample>(replay = 0, extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val wristbandImuStream: SharedFlow<com.wearmux.android.integration.protocol.WristbandImuSample> = _wristbandImuStream
+        internal val _wristbandFusedImuStream = MutableSharedFlow<com.wearmux.android.integration.protocol.WristbandFusedImuSample>(replay = 0, extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val wristbandFusedImuStream: SharedFlow<com.wearmux.android.integration.protocol.WristbandFusedImuSample> = _wristbandFusedImuStream
         internal val _latestGlassesQuaternion = MutableStateFlow<FloatArray?>(null); val latestGlassesQuaternion: StateFlow<FloatArray?> = _latestGlassesQuaternion
         internal val _latestGyIntegralDeg = MutableStateFlow<Float?>(null); val latestGyIntegralDeg: StateFlow<Float?> = _latestGyIntegralDeg
         internal val _latestGySpreadDeg = MutableStateFlow<Float?>(null); val latestGySpreadDeg: StateFlow<Float?> = _latestGySpreadDeg
@@ -338,6 +349,8 @@ class WearableService : Service(), LifecycleOwner {
         internal val _atcllEndpoint = MutableStateFlow<String?>(null); val atcllEndpoint: StateFlow<String?> = _atcllEndpoint
         internal val _unifiedServerUrl = MutableStateFlow(UNIFIED_SERVER_DEFAULT_URL); val unifiedServerUrl: StateFlow<String> = _unifiedServerUrl
         internal val _mqttConfig = MutableStateFlow(MqttConfig()); val mqttConfig: StateFlow<MqttConfig> = _mqttConfig
+        internal val _imuCoCoConfig = MutableStateFlow(com.wearmux.android.integration.api.ImuCoCoSinkConfig())
+        val imuCoCoConfig: StateFlow<com.wearmux.android.integration.api.ImuCoCoSinkConfig> = _imuCoCoConfig
 
         var instance: WearableService? = null
             private set
@@ -536,6 +549,12 @@ class WearableService : Service(), LifecycleOwner {
         override fun onImuSample(id: WearableId, sample: ImuSample, timestampRaw16: Int, timestampEstimatedMs: Long) =
             handleWristbandImuSample(id, sample, timestampRaw16, timestampEstimatedMs)
         override fun onQuaternion(id: WearableId, quaternion: FloatArray) = handleGlassesQuaternion(quaternion)
+        override fun onGlassesFusedSample(id: WearableId, sample: com.wearmux.android.integration.protocol.GlassesFusedImuSample) {
+            WearableService._glassesFusedImuStream.tryEmit(sample)
+        }
+        override fun onWristbandFusedSample(id: WearableId, sample: com.wearmux.android.integration.protocol.WristbandFusedImuSample) {
+            WearableService._wristbandFusedImuStream.tryEmit(sample)
+        }
         override fun onTfliteInference(id: WearableId, label: String, score: Float, timestampEstimatedMs: Long, values: FloatArray) =
             handleWristbandTfliteInference(id, label, score, timestampEstimatedMs, values)
     }
@@ -585,6 +604,21 @@ class WearableService : Service(), LifecycleOwner {
     internal val mqttPublisher by lazy {
         com.wearmux.android.integration.api.MqttObservationPublisher(
             scope = serviceScope, config = { _mqttConfig.value }, onLog = ::appendLog,
+        )
+    }
+    /** Sink UDP para o IMUCoCo: streams não-fundidos por dispositivo, nunca o CoAxialImuFusion. */
+    internal val imuCoCoSink by lazy {
+        com.wearmux.android.integration.modules.sensors.ImuUdpTriStreamSink(
+            scope = serviceScope,
+            config = { _imuCoCoConfig.value },
+            glassesImuStream = glassesFusedImuStream,
+            watchImuStream = watchClient.watchFusedImuStream,
+            phoneImuStream = phoneImuStream,
+            wristbandImuStream = wristbandFusedImuStream,
+            isGlassesActive = { _glassesState.value.isOnlineBle() },
+            isWatchActive = { _watchState.value == com.wearmux.android.integration.modules.wearos.WatchClient.State.STREAMING },
+            isPhoneActive = { _phoneSensorsActive.value },
+            isWristbandActive = { _wristbandState.value.isOnlineBle() },
         )
     }
     internal val cloudKwsForwarder by lazy {
@@ -734,7 +768,7 @@ val glassesBleClient: OmiGlassesBleClientApi?
         timeSyncManager = TimeSyncManager(); cloudLatencyReporter = CloudLatencyReporter()
         appendLog("☁ IMU host-inference reporter active")
 
-        wireCoAxialFusion(); bootstrapWatchClient(); bootstrapCrossingZones(); bootstrapSafety()
+        wireCoAxialFusion(); imuCoCoSink.start(); bootstrapWatchClient(); bootstrapCrossingZones(); bootstrapSafety()
         connectKwsInternal()
         serviceScope.launch { safetyToggles.uc1.collect { _safetyUc1Enabled.value = it } }
         serviceScope.launch { safetyToggles.uc3.collect { _safetyUc3Enabled.value = it } }
@@ -789,6 +823,7 @@ val glassesBleClient: OmiGlassesBleClientApi?
         routeImuOnly = { routeImuOnly }, waitingForAnchorFix = { waitingForAnchorFix },
         onAnchor = { lat, lon -> routeRecording.consumeAnchor(lat, lon) },
         uc1_4Enabled = { _safetyUc1_4Enabled.value },
+        phoneImuStream = _phoneImuStream,
     ).start()
 
     internal fun startCameraObservers() = com.wearmux.android.integration.modules.camera.CameraObserversWiring(
