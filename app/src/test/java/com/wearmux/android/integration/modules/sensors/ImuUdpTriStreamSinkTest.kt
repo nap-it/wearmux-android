@@ -358,4 +358,67 @@ class ImuUdpTriStreamSinkTest {
         assertEquals(0.3f, fields[12].toFloat(), 0.0001f)
         assertEquals(0.9f, fields[13].toFloat(), 0.0001f)
     }
+
+    @Test
+    fun `two distinct wristbands both send, tagged by their own instance id`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val glassesStream = MutableSharedFlow<GlassesFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val watchStream = MutableSharedFlow<WatchFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val phoneStream = MutableSharedFlow<PhoneFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val wristbandStream = MutableSharedFlow<WristbandFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val transport = FakeTransport()
+        val config = ImuCoCoSinkConfig(enabled = true, host = "127.0.0.1", port = 8001, userId = "u1")
+
+        val sink = ImuUdpTriStreamSink(
+            scope = scope, config = { config },
+            glassesImuStream = glassesStream, watchImuStream = watchStream,
+            phoneImuStream = phoneStream, wristbandImuStream = wristbandStream,
+            transport = transport,
+        )
+        sink.start()
+        testScheduler.runCurrent()
+
+        wristbandStream.emit(WristbandFusedImuSample(ax = 1f, ay = 0f, az = 0f, qx = 0f, qy = 0f, qz = 0f, qw = 1f, instanceId = "AA:BB"))
+        wristbandStream.emit(WristbandFusedImuSample(ax = 2f, ay = 0f, az = 0f, qx = 0f, qy = 0f, qz = 0f, qw = 1f, instanceId = "CC:DD"))
+        testScheduler.advanceTimeBy(25)
+        testScheduler.runCurrent()
+
+        sink.stop(); scope.cancel()
+
+        val aa = transport.sent.first { it.third.contains(";wristband:AA:BB;") }
+        val cc = transport.sent.first { it.third.contains(";wristband:CC:DD;") }
+        assertEquals(1f, aa.third.substringAfter("motion:").trim().split(" ")[1].toFloat(), 0.0001f)
+        assertEquals(2f, cc.third.substringAfter("motion:").trim().split(" ")[1].toFloat(), 0.0001f)
+    }
+
+    @Test
+    fun `same wristband instance id keeps updating one slot, not accumulating duplicates`() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val glassesStream = MutableSharedFlow<GlassesFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val watchStream = MutableSharedFlow<WatchFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val phoneStream = MutableSharedFlow<PhoneFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val wristbandStream = MutableSharedFlow<WristbandFusedImuSample>(replay = 0, extraBufferCapacity = 16)
+        val transport = FakeTransport()
+        val config = ImuCoCoSinkConfig(enabled = true, host = "127.0.0.1", port = 8001, userId = "u1")
+
+        val sink = ImuUdpTriStreamSink(
+            scope = scope, config = { config },
+            glassesImuStream = glassesStream, watchImuStream = watchStream,
+            phoneImuStream = phoneStream, wristbandImuStream = wristbandStream,
+            transport = transport,
+        )
+        sink.start()
+        testScheduler.runCurrent()
+
+        wristbandStream.emit(WristbandFusedImuSample(ax = 1f, ay = 0f, az = 0f, qx = 0f, qy = 0f, qz = 0f, qw = 1f, instanceId = "AA:BB"))
+        wristbandStream.emit(WristbandFusedImuSample(ax = 9f, ay = 0f, az = 0f, qx = 0f, qy = 0f, qz = 0f, qw = 1f, instanceId = "AA:BB"))
+        testScheduler.advanceTimeBy(25)
+        testScheduler.runCurrent()
+
+        sink.stop(); scope.cancel()
+
+        val matching = transport.sent.filter { it.third.contains(";wristband:AA:BB;") }
+        assertEquals("exactly one packet per instance id per tick", 1, matching.size)
+        assertEquals(9f, matching.first().third.substringAfter("motion:").trim().split(" ")[1].toFloat(), 0.0001f)
+    }
 }

@@ -32,6 +32,9 @@ class DatagramImuUdpTransport : ImuUdpTransport {
     }
 }
 
+/** Map key for a wristband sample with no instanceId (single-wristband, no multi-device setup). */
+private const val DEFAULT_WRISTBAND_KEY = "__default_wristband__"
+
 /**
  * Subscribes directly to the 4 already-fused per-device IMU streams (never
  * CoAxialImuFusion, which averages different body positions) and sends
@@ -55,7 +58,7 @@ class ImuUdpTriStreamSink(
     @Volatile private var latestGlasses: GlassesFusedImuSample? = null
     @Volatile private var latestWatch: WatchFusedImuSample? = null
     @Volatile private var latestPhone: PhoneFusedImuSample? = null
-    @Volatile private var latestWristband: WristbandFusedImuSample? = null
+    private val latestWristbands = java.util.concurrent.ConcurrentHashMap<String, WristbandFusedImuSample>()
 
     private val glassesImuStream = glassesImuStream
     private val watchImuStream = watchImuStream
@@ -70,7 +73,11 @@ class ImuUdpTriStreamSink(
         collectJobs += scope.launch { glassesImuStream.collect { latestGlasses = it } }
         collectJobs += scope.launch { watchImuStream.collect { latestWatch = it } }
         collectJobs += scope.launch { phoneImuStream.collect { latestPhone = it } }
-        collectJobs += scope.launch { wristbandImuStream.collect { latestWristband = it } }
+        collectJobs += scope.launch {
+            wristbandImuStream.collect { sample ->
+                latestWristbands[sample.instanceId ?: DEFAULT_WRISTBAND_KEY] = sample
+            }
+        }
         val periodMs = (1000L / outputHz).coerceAtLeast(5L)
         pumpJob = scope.launch {
             while (true) {
@@ -93,7 +100,7 @@ class ImuUdpTriStreamSink(
         if (!isGlassesActive()) latestGlasses = null
         if (!isPhoneActive()) latestPhone = null
         if (!isWatchActive()) latestWatch = null
-        if (!isWristbandActive()) latestWristband = null
+        if (!isWristbandActive()) latestWristbands.clear()
 
         latestGlasses?.let {
             sendFusedDevice(cfg, "glasses", it.ax, it.ay, it.az, it.qx, it.qy, it.qz, it.qw)
@@ -101,8 +108,9 @@ class ImuUdpTriStreamSink(
         latestPhone?.let {
             sendFusedDevice(cfg, "phone", it.ax, it.ay, it.az, it.qx, it.qy, it.qz, it.qw)
         }
-        latestWristband?.let {
-            sendFusedDevice(cfg, "wristband", it.ax, it.ay, it.az, it.qx, it.qy, it.qz, it.qw)
+        latestWristbands.values.forEach {
+            val tag = if (it.instanceId != null) "wristband:${it.instanceId}" else "wristband"
+            sendFusedDevice(cfg, tag, it.ax, it.ay, it.az, it.qx, it.qy, it.qz, it.qw)
         }
         latestWatch?.let {
             sendFusedDevice(cfg, "watch", it.ax, it.ay, it.az, it.qx, it.qy, it.qz, it.qw)

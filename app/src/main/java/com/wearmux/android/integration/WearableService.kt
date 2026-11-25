@@ -553,7 +553,7 @@ class WearableService : Service(), LifecycleOwner {
             WearableService._glassesFusedImuStream.tryEmit(sample)
         }
         override fun onWristbandFusedSample(id: WearableId, sample: com.wearmux.android.integration.protocol.WristbandFusedImuSample) {
-            WearableService._wristbandFusedImuStream.tryEmit(sample)
+            WearableService._wristbandFusedImuStream.tryEmit(sample.copy(instanceId = id.raw))
         }
         override fun onTfliteInference(id: WearableId, label: String, score: Float, timestampEstimatedMs: Long, values: FloatArray) =
             handleWristbandTfliteInference(id, label, score, timestampEstimatedMs, values)

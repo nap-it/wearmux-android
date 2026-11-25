@@ -17,6 +17,7 @@ package com.wearmux.android.integration.protocol
 data class WristbandFusedImuSample(
     val ax: Float, val ay: Float, val az: Float,
     val qx: Float, val qy: Float, val qz: Float, val qw: Float,
+    val instanceId: String? = null,
 )
 
 /** BNO085 SH-2 Q8 scale for LINEAR_ACCELERATION reports. */
